@@ -4,3 +4,4 @@ __pycache__/
 runs/
 checkpoints/
 *.gif
+personal_reference/
