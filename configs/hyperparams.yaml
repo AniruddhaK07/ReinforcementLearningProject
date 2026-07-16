@@ -1,0 +1,29 @@
+# AI Sandbox — Hyperparameter Configuration
+
+training:
+  lr: 3e-4
+  gamma: 0.99
+  lam: 0.95
+  eps_clip: 0.2
+  entropy_coef: 0.01
+  value_coef: 0.5
+  max_grad_norm: 0.5
+  update_epochs: 10
+  mini_batch_size: 64
+  rollout_steps: 2048
+  max_iterations: 500
+  save_every: 50
+
+environment:
+  max_steps: 2000
+  n_rays: 8
+  ray_max_dist: 200.0
+
+physics:
+  max_speed: 8.0
+  acceleration: 0.3
+  brake_force: 0.5
+  friction: 0.05
+  angular_friction: 0.1
+  turn_rate: 0.04
+  drift_factor: 0.92
