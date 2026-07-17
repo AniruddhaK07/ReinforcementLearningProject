@@ -17,7 +17,7 @@ def record_gif(checkpoint: str, output: str = "gameplay.gif", max_frames: int = 
     state, _ = env.reset()
 
     for _ in range(max_frames):
-        action, _, _ = agent.select_action(state)
+        action, _, _ = agent.select_action(state, deterministic=True)
         state, reward, done, truncated, _ = env.step(action)
         frame = env._render_frame_rgb()
         frames.append(frame)
