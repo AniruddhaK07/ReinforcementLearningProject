@@ -14,7 +14,7 @@ def play(checkpoint_path: str):
     total_reward = 0
 
     while True:
-        action, _, _ = agent.select_action(state)
+        action, _, _ = agent.select_action(state, deterministic=True)
         state, reward, done, truncated, _ = env.step(action)
         total_reward += reward
         if done or truncated:
