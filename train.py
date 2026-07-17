@@ -12,7 +12,9 @@ def train(args):
     device = "cuda" if torch.cuda.is_available() and args.cuda else "cpu"
     print(f"Training on: {device}")
 
-    env = CarDriftEnv(render_mode="human" if args.render else None)
+    # Use frame_skip=2 for faster training unless rendering is enabled
+    frame_skip = 1 if args.render else 2
+    env = CarDriftEnv(render_mode="human" if args.render else None, frame_skip=frame_skip)
     agent = PPO(
         obs_dim=12, act_dim=2, lr=args.lr, gamma=args.gamma, lam=args.lam,
         eps_clip=args.eps_clip, entropy_coef=args.entropy_coef,
@@ -28,44 +30,90 @@ def train(args):
     os.makedirs("runs", exist_ok=True)
 
     writer = SummaryWriter(log_dir=f"runs/{args.run_name}")
-    buffer = RolloutBuffer()
+    buffer = RolloutBuffer(args.rollout_steps, obs_dim=12, act_dim=2)
     rollout_steps = args.rollout_steps
 
     global_step = 0
     episode = 0
     episode_reward = 0.0
+    episode_rewards_history = []
+    
     state, _ = env.reset()
+    action, log_prob, value = agent.select_action(state)
+
+    early_stop = False
 
     for iteration in range(1, args.max_iterations + 1):
+        if early_stop:
+            break
+            
         buffer.clear()
 
         # ── Rollout Phase ──────────────────────────────────
         for step in range(rollout_steps):
-            action, log_prob, value = agent.select_action(state)
             next_state, reward, done, truncated, _ = env.step(action)
-
-            buffer.store(state, action, log_prob, reward, value, done or truncated)
             episode_reward += reward
             global_step += 1
 
-            if done or truncated:
+            # Determine next_value (bootstrap value for GAE)
+            if done:
+                next_value = 0.0
                 writer.add_scalar("charts/episode_reward", episode_reward, global_step)
                 writer.add_scalar("charts/episode_length", env.step_count, global_step)
                 episode += 1
                 print(f"Episode {episode:>5d} | Reward: {episode_reward:>8.1f} | Steps: {env.step_count}")
+                
+                episode_rewards_history.append(episode_reward)
+                if len(episode_rewards_history) > 10:
+                    episode_rewards_history.pop(0)
+                
+                # Check early stopping condition
+                if len(episode_rewards_history) >= 10 and np.mean(episode_rewards_history) >= 180.0:
+                    print(f"Early stopping triggered! Mean reward over last 10 episodes: {np.mean(episode_rewards_history):.1f} >= 180.0")
+                    early_stop = True
+                
                 episode_reward = 0.0
-                state, _ = env.reset()
+                next_state_reset, _ = env.reset()
+                next_action, next_log_prob, next_value_for_next_step = agent.select_action(next_state_reset)
+            elif truncated:
+                # We need the value of the actual next_state (before reset) to bootstrap correctly
+                with torch.no_grad():
+                    next_state_t = torch.FloatTensor(next_state).unsqueeze(0).to(device)
+                    _, _, _, next_value_tensor = agent.policy.get_action_and_value(next_state_t)
+                    next_value = next_value_tensor.item()
+                
+                writer.add_scalar("charts/episode_reward", episode_reward, global_step)
+                writer.add_scalar("charts/episode_length", env.step_count, global_step)
+                episode += 1
+                print(f"Episode {episode:>5d} | Reward: {episode_reward:>8.1f} | Steps: {env.step_count}")
+                
+                episode_rewards_history.append(episode_reward)
+                if len(episode_rewards_history) > 10:
+                    episode_rewards_history.pop(0)
+                    
+                episode_reward = 0.0
+                next_state_reset, _ = env.reset()
+                next_action, next_log_prob, next_value_for_next_step = agent.select_action(next_state_reset)
             else:
-                state = next_state
+                # Normal step: get value of next_state to act as next_value
+                next_action, next_log_prob, next_value = agent.select_action(next_state)
+                next_value_for_next_step = next_value
+                next_state_reset = next_state
+
+            # Store the transition
+            buffer.store(state, action, log_prob, reward, value, done, truncated, next_value)
+
+            # Advance state, action, log_prob, value to next step
+            state = next_state_reset if (done or truncated) else next_state
+            action = next_action
+            log_prob = next_log_prob
+            value = next_value_for_next_step
+
+        if early_stop:
+            break
 
         # ── Compute GAE ────────────────────────────────────
-        with torch.no_grad():
-            _, _, _, last_value = agent.policy.get_action_and_value(
-                torch.FloatTensor(state).unsqueeze(0).to(device)
-            )
-            last_value = last_value.item()
-
-        advantages, returns = buffer.compute_gae(last_value, args.gamma, args.lam)
+        advantages, returns = buffer.compute_gae(args.gamma, args.lam)
         data = buffer.get_tensors(advantages, returns, device)
 
         # ── PPO Update ─────────────────────────────────────
