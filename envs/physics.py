@@ -9,6 +9,8 @@ class CarPhysics:
         self.angle: float = 0.0
         self.speed: float = 0.0
         self.angular_vel: float = 0.0
+        self.vx: float = 0.0
+        self.vy: float = 0.0
 
         self.MAX_SPEED = 8.0
         self.ACCELERATION = 0.3
@@ -34,13 +36,23 @@ class CarPhysics:
 
         self.speed *= (1.0 - self.FRICTION)
 
-        forward_x = np.cos(self.angle) * self.speed * self.DRIFT_FACTOR
-        forward_y = np.sin(self.angle) * self.speed * self.DRIFT_FACTOR
+        # Blend actual velocity with target velocity along the heading angle using DRIFT_FACTOR
+        target_vx = np.cos(self.angle) * self.speed
+        target_vy = np.sin(self.angle) * self.speed
 
-        self.x += forward_x * dt
-        self.y += forward_y * dt
+        if abs(self.speed) < 0.1:
+            self.vx = 0.0
+            self.vy = 0.0
+        else:
+            self.vx = self.vx * self.DRIFT_FACTOR + target_vx * (1.0 - self.DRIFT_FACTOR)
+            self.vy = self.vy * self.DRIFT_FACTOR + target_vy * (1.0 - self.DRIFT_FACTOR)
+
+        self.x += self.vx * dt
+        self.y += self.vy * dt
 
     def reset(self, x: float, y: float, angle: float = 0.0):
         self.x, self.y, self.angle = x, y, angle
         self.speed = 0.0
         self.angular_vel = 0.0
+        self.vx = 0.0
+        self.vy = 0.0
