@@ -9,9 +9,10 @@ from envs.track import Track
 class CarDriftEnv(gym.Env):
     metadata = {"render_modes": ["human", "rgb_array", None], "render_fps": 60}
 
-    def __init__(self, render_mode=None):
+    def __init__(self, render_mode=None, frame_skip=1):
         super().__init__()
         self.render_mode = render_mode
+        self.frame_skip = frame_skip
         self.track = Track()
         self.car = CarPhysics()
 
@@ -38,20 +39,37 @@ class CarDriftEnv(gym.Env):
         self.next_checkpoint = 0
         self.idle_frames = 0
         self.step_count = 0
+        self.last_steering = 0.0
         return self._get_obs(), {}
 
     def step(self, action):
-        self.car.update(throttle=float(action[0]), steering=float(action[1]))
-        self.step_count += 1
+        reward_sum = 0.0
+        done = False
+        truncated = False
 
-        collision = self._check_collision()
-        reward, done = self._compute_reward(collision)
-        truncated = self.step_count >= self.max_steps
+        # Penalize steering changes (hesitation/wiggling)
+        steering_change = abs(float(action[1]) - self.last_steering)
+        self.last_steering = float(action[1])
+
+        for _ in range(self.frame_skip):
+            self.car.update(throttle=float(action[0]), steering=float(action[1]))
+            self.step_count += 1
+
+            collision = self._check_collision()
+            reward, done = self._compute_reward(collision)
+            truncated = self.step_count >= self.max_steps
+            reward_sum += reward
+
+            if done or truncated:
+                break
+
+        # Apply steering change penalty
+        reward_sum -= 0.05 * steering_change
 
         if self.render_mode == "human":
             self._render_frame()
 
-        return self._get_obs(), reward, done, truncated, {}
+        return self._get_obs(), reward_sum, done, truncated, {}
 
     def _get_obs(self):
         rays = self._cast_rays(n_rays=8)
@@ -132,10 +150,7 @@ class CarDriftEnv(gym.Env):
         """Angle between car heading and velocity direction."""
         if abs(self.car.speed) < 0.1:
             return 0.0
-        vel_angle = np.arctan2(
-            np.sin(self.car.angle) * self.car.speed,
-            np.cos(self.car.angle) * self.car.speed,
-        )
+        vel_angle = np.arctan2(self.car.vy, self.car.vx)
         drift = self.car.angle - vel_angle
         # Normalize to [-pi, pi]
         drift = (drift + np.pi) % (2 * np.pi) - np.pi
@@ -181,17 +196,22 @@ class CarDriftEnv(gym.Env):
                 reward += 100.0  # lap complete
                 done = True
 
-        # Speed reward (only positive speed counts)
+        # Speed reward & Drift bonus rebalanced based on straight vs turn
         norm_speed = max(self.car.speed, 0) / self.car.MAX_SPEED
-        reward += 0.1 * norm_speed
-
-        # Drift bonus
-        drift_angle = self._get_drift_angle()
-        if abs(drift_angle) > 0.15 and self.car.speed > 2.0:
-            reward += 2.0 * abs(drift_angle) * norm_speed
+        cp_dir_angle = self._checkpoint_direction()
+        
+        is_turn = abs(cp_dir_angle) > 0.2
+        if is_turn:
+            # On turns: lower speed reward (encourage braking/control), higher drift reward
+            reward += 0.05 * norm_speed
+            drift_angle = self._get_drift_angle()
+            if abs(drift_angle) > 0.15 and self.car.speed > 2.0 and np.cos(cp_dir_angle) > 0.5:
+                reward += 0.8 * abs(drift_angle) * norm_speed
+        else:
+            # On straights: higher speed reward, no drift reward
+            reward += 0.3 * norm_speed
 
         # Directional progress bonus (encourages heading toward checkpoint)
-        cp_dir_angle = self._checkpoint_direction()
         progress_reward = (self.car.speed * np.cos(cp_dir_angle)) / self.car.MAX_SPEED
         reward += 1.0 * progress_reward
 
