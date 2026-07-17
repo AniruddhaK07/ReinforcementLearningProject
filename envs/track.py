@@ -19,10 +19,11 @@ class Track:
         """
         control = np.array([
             [200, 650],   # Start of main straight (Bottom left)
-            [1000, 650],  # End of main straight (Bottom right)
-            [1180, 550],  # Sharp right
-            [1100, 400],  # Chicane entry
-            [800, 450],   # Chicane exit (heading left)
+            [900, 650],   # End of main straight (Bottom right)
+            [1150, 580],  # Wide, sweeping turn entry
+            [1180, 450],  # Apex of turnaround loop (heading North)
+            [1050, 360],  # Turnaround loop exit (heading West-Left)
+            [850, 420],   # Gentle S-bend exit
             [500, 450],   # Back straight
             [350, 430],   # Hairpin entry
             [250, 350],   # Hairpin apex (pushed further left for wider radius)
