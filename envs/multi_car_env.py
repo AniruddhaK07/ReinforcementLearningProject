@@ -10,9 +10,10 @@ from envs.track import Track
 class MultiCarDriftEnv(gym.Env):
     metadata = {"render_modes": ["human", "rgb_array", None], "render_fps": 60}
 
-    def __init__(self, ghost_policy=None, render_mode=None):
+    def __init__(self, ghost_policy=None, render_mode=None, frame_skip=1):
         super().__init__()
         self.render_mode = render_mode
+        self.frame_skip = frame_skip
         self.track = Track()
         
         # Red car (Learner) and Green car (Ghost)
@@ -56,6 +57,7 @@ class MultiCarDriftEnv(gym.Env):
         self.next_cp_green = 0
         self.idle_frames = 0
         self.step_count = 0
+        self.last_steering_red = 0.0
         
         return self._get_obs_red(), {}
 
@@ -65,33 +67,43 @@ class MultiCarDriftEnv(gym.Env):
         if self.ghost_policy is not None:
             obs_green = self._get_obs_green()
             with torch.no_grad():
-                obs_t = torch.tensor(obs_green, dtype=torch.float32).unsqueeze(0)
+                device = next(self.ghost_policy.parameters()).device
+                obs_t = torch.tensor(obs_green, dtype=torch.float32).unsqueeze(0).to(device)
                 mean, _ = self.ghost_policy(obs_t)
-                action_green = mean.squeeze(0).numpy()
+                action_green = mean.squeeze(0).cpu().numpy()
         else:
             action_green = np.array([0.5, 0.0])  # fallback
 
-        # 2. Update physics
-        self.car_red.update(throttle=float(action_red[0]), steering=float(action_red[1]))
-        self.car_green.update(throttle=float(action_green[0]), steering=float(action_green[1]))
-        self.step_count += 1
+        steering_change = abs(float(action_red[1]) - self.last_steering_red)
+        self.last_steering_red = float(action_red[1])
 
-        # 3. Handle ghost logic (it just drives, if it collides it resets or stops, but our 300_iter model won't crash)
-        self._check_and_update_cp_green()
-        if self._check_collision(self.car_green):
-            # Slow it down significantly if it somehow hits a wall
-            self.car_green.speed *= 0.5 
+        for _ in range(self.frame_skip):
+            # 2. Update physics
+            self.car_red.update(throttle=float(action_red[0]), steering=float(action_red[1]))
+            self.car_green.update(throttle=float(action_green[0]), steering=float(action_green[1]))
+            self.step_count += 1
 
-        # 4. Red car logic & reward
-        collision_red = self._check_collision(self.car_red)
-        reward, done = self._compute_reward_red(collision_red)
-        
-        truncated = self.step_count >= self.max_steps
+            # 3. Handle ghost logic
+            self._check_and_update_cp_green()
+            if self._check_collision(self.car_green):
+                self.car_green.speed *= 0.5 
+
+            # 4. Red car logic & reward
+            collision_red = self._check_collision(self.car_red)
+            reward, done = self._compute_reward_red(collision_red)
+            truncated = self.step_count >= self.max_steps
+            reward_sum += reward
+
+            if done or truncated:
+                break
+
+        # Apply steering change penalty
+        reward_sum -= 0.05 * steering_change
 
         if self.render_mode == "human":
             self._render_frame()
 
-        return self._get_obs_red(), reward, done, truncated, {}
+        return self._get_obs_red(), reward_sum, done, truncated, {}
 
     def _get_obs_green(self):
         # Ghost needs standard 12-dim observation to function
@@ -172,7 +184,7 @@ class MultiCarDriftEnv(gym.Env):
 
     def _get_drift_angle(self, car):
         if abs(car.speed) < 0.1: return 0.0
-        vel_angle = np.arctan2(np.sin(car.angle) * car.speed, np.cos(car.angle) * car.speed)
+        vel_angle = np.arctan2(car.vy, car.vx)
         drift = car.angle - vel_angle
         return (drift + np.pi) % (2 * np.pi) - np.pi
 
@@ -228,15 +240,22 @@ class MultiCarDriftEnv(gym.Env):
                 reward += 200.0 + time_bonus
                 done = True
 
-        # Normal racing rewards
+        # Speed reward & Drift bonus rebalanced based on straight vs turn
         norm_speed = max(self.car_red.speed, 0) / self.car_red.MAX_SPEED
-        reward += 0.1 * norm_speed
-
-        drift_angle = self._get_drift_angle(self.car_red)
-        if abs(drift_angle) > 0.15 and self.car_red.speed > 2.0:
-            reward += 2.0 * abs(drift_angle) * norm_speed
-
         cp_dir_angle = self._checkpoint_direction(self.car_red, self.next_cp_red)
+        
+        is_turn = abs(cp_dir_angle) > 0.2
+        if is_turn:
+            # On turns: lower speed reward (encourage braking/control), higher drift reward
+            reward += 0.05 * norm_speed
+            drift_angle = self._get_drift_angle(self.car_red)
+            if abs(drift_angle) > 0.15 and self.car_red.speed > 2.0 and np.cos(cp_dir_angle) > 0.5:
+                reward += 0.8 * abs(drift_angle) * norm_speed
+        else:
+            # On straights: higher speed reward, no drift reward
+            reward += 0.3 * norm_speed
+
+        # Directional progress bonus (encourages heading toward checkpoint)
         progress_reward = (self.car_red.speed * np.cos(cp_dir_angle)) / self.car_red.MAX_SPEED
         reward += 1.0 * progress_reward
 
