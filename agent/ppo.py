@@ -22,14 +22,26 @@ class PPO:
         self.optimizer = torch.optim.Adam(self.policy.parameters(), lr=lr)
 
     @torch.no_grad()
-    def select_action(self, state):
-        state_t = torch.FloatTensor(state).unsqueeze(0).to(self.device)
-        action, log_prob, _, value = self.policy.get_action_and_value(state_t)
-        return (
-            action.squeeze(0).cpu().numpy(),
-            log_prob.item(),
-            value.item(),
-        )
+    def select_action(self, state, is_batched=False, deterministic=False):
+        if is_batched:
+            state_t = torch.as_tensor(state, dtype=torch.float32, device=self.device)
+        else:
+            state_t = torch.FloatTensor(state).unsqueeze(0).to(self.device)
+        
+        action, log_prob, _, value = self.policy.get_action_and_value(state_t, deterministic=deterministic)
+        
+        if is_batched:
+            return (
+                action.cpu().numpy(),
+                log_prob.cpu().numpy(),
+                value.cpu().numpy(),
+            )
+        else:
+            return (
+                action.squeeze(0).cpu().numpy(),
+                log_prob.item(),
+                value.item(),
+            )
 
     def update(self, buffer_data: dict) -> dict:
         states = buffer_data["states"]
@@ -37,8 +49,7 @@ class PPO:
         old_log_probs = buffer_data["old_log_probs"]
         advantages = buffer_data["advantages"]
         returns = buffer_data["returns"]
-
-        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        old_values = buffer_data["old_values"]
 
         total_samples = len(states)
         metrics = {"policy_loss": 0, "value_loss": 0, "entropy": 0, "approx_kl": 0}
@@ -54,15 +65,30 @@ class PPO:
                     states[idx], actions[idx]
                 )
 
+                # Normalize advantages per mini-batch
+                mb_advantages = advantages[idx]
+                mb_advantages = (mb_advantages - mb_advantages.mean()) / (mb_advantages.std() + 1e-8)
+
+                # Policy loss (clipped surrogate)
                 ratio = (new_log_probs - old_log_probs[idx]).exp()
-                surr1 = ratio * advantages[idx]
-                surr2 = torch.clamp(ratio, 1.0 - self.eps_clip, 1.0 + self.eps_clip) * advantages[idx]
+                surr1 = ratio * mb_advantages
+                surr2 = torch.clamp(ratio, 1.0 - self.eps_clip, 1.0 + self.eps_clip) * mb_advantages
                 policy_loss = -torch.min(surr1, surr2).mean()
 
-                value_loss = nn.functional.mse_loss(new_values, returns[idx])
+                # Value loss with dual clipping
+                value_pred_clipped = old_values[idx] + torch.clamp(
+                    new_values - old_values[idx],
+                    -self.eps_clip,
+                    self.eps_clip
+                )
+                value_losses_unclipped = (new_values - returns[idx]) ** 2
+                value_losses_clipped = (value_pred_clipped - returns[idx]) ** 2
+                value_loss = torch.max(value_losses_unclipped, value_losses_clipped).mean()
 
+                # Entropy bonus
                 entropy_loss = -entropy.mean()
 
+                # Total loss
                 loss = policy_loss + self.value_coef * value_loss + self.entropy_coef * entropy_loss
 
                 self.optimizer.zero_grad()
